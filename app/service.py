@@ -44,25 +44,65 @@ class MatchingService:
     def _sponsor_rows(self, conn: sqlite3.Connection) -> List[sqlite3.Row]:
         return conn.execute("SELECT * FROM sponsors ORDER BY id").fetchall()
 
-    def _sponsor_projects(self, conn: sqlite3.Connection) -> Dict[int, set]:
+    def _sponsor_projects(
+        self, conn: sqlite3.Connection, sponsor_id: Optional[int] = None
+    ) -> Dict[int, set]:
         projects: Dict[int, set] = {}
-        for row in conn.execute("SELECT sponsor_id, project FROM sponsor_projects"):
+        if sponsor_id is None:
+            rows = conn.execute(
+                "SELECT sponsor_id, project FROM sponsor_projects"
+            )
+        else:
+            rows = conn.execute(
+                "SELECT sponsor_id, project FROM sponsor_projects "
+                "WHERE sponsor_id = ?",
+                (sponsor_id,),
+            )
+        for row in rows:
             projects.setdefault(row["sponsor_id"], set()).add(row["project"])
         return projects
 
+    @staticmethod
+    def _sum_lines(rows) -> Dict[int, int]:
+        """在 Python 侧汇总金额：单行金额都在 int64 内，但同一家的累计
+        （尤其历年被收回的总额）可能超过 SQLite 有符号 64 位上限，
+        SQL SUM() 会抛 integer overflow；Python 整数精度不限。"""
+        totals: Dict[int, int] = {}
+        for row in rows:
+            sid = row["sponsor_id"]
+            totals[sid] = totals.get(sid, 0) + row["amount_cents"]
+        return totals
+
     def _committed_by_sponsor(self, conn: sqlite3.Connection) -> Dict[int, int]:
         rows = conn.execute(
-            "SELECT sponsor_id, COALESCE(SUM(amount_cents), 0) AS total "
-            "FROM voucher_lines WHERE released_at IS NULL GROUP BY sponsor_id"
-        ).fetchall()
-        return {r["sponsor_id"]: r["total"] for r in rows}
+            "SELECT sponsor_id, amount_cents FROM voucher_lines "
+            "WHERE released_at IS NULL"
+        )
+        return self._sum_lines(rows)
 
     def _released_by_sponsor(self, conn: sqlite3.Connection) -> Dict[int, int]:
         rows = conn.execute(
-            "SELECT sponsor_id, COALESCE(SUM(amount_cents), 0) AS total "
-            "FROM voucher_lines WHERE released_at IS NOT NULL GROUP BY sponsor_id"
-        ).fetchall()
-        return {r["sponsor_id"]: r["total"] for r in rows}
+            "SELECT sponsor_id, amount_cents FROM voucher_lines "
+            "WHERE released_at IS NOT NULL"
+        )
+        return self._sum_lines(rows)
+
+    def _sponsor_sums(
+        self, conn: sqlite3.Connection, sponsor_id: int
+    ) -> Tuple[int, int]:
+        """单家的 (未释放占用, 累计已收回)，只扫该家的单据行。"""
+        committed = 0
+        released = 0
+        for row in conn.execute(
+            "SELECT amount_cents, released_at FROM voucher_lines "
+            "WHERE sponsor_id = ?",
+            (sponsor_id,),
+        ):
+            if row["released_at"] is None:
+                committed += row["amount_cents"]
+            else:
+                released += row["amount_cents"]
+        return committed, released
 
     def _sponsor_available(
         self, conn: sqlite3.Connection, sponsor_id: int
@@ -72,13 +112,26 @@ class MatchingService:
         ).fetchone()
         if row is None:
             raise ApiError(404, "赞助方不存在")
-        committed = self._committed_by_sponsor(conn).get(sponsor_id, 0)
+        committed, _ = self._sponsor_sums(conn, sponsor_id)
         return row["quota_cents"] - committed
 
-    def _sponsor_out(self, conn: sqlite3.Connection, sponsor: sqlite3.Row):
-        committed = self._committed_by_sponsor(conn).get(sponsor["id"], 0)
-        released = self._released_by_sponsor(conn).get(sponsor["id"], 0)
-        projects = self._sponsor_projects(conn).get(sponsor["id"], set())
+    def _sponsor_out(
+        self,
+        conn: sqlite3.Connection,
+        sponsor: sqlite3.Row,
+        sums: Optional[Tuple[int, int]] = None,
+        projects: Optional[set] = None,
+    ):
+        # 单家场景（查看单家 / 登记返回）只查该家的退回记录；
+        # 列表场景由调用方一次性算好后传入。
+        if sums is None:
+            committed, released = self._sponsor_sums(conn, sponsor["id"])
+        else:
+            committed, released = sums
+        if projects is None:
+            projects = self._sponsor_projects(conn, sponsor["id"]).get(
+                sponsor["id"], set()
+            )
         return {
             "id": sponsor["id"],
             "name": sponsor["name"],
@@ -116,7 +169,21 @@ class MatchingService:
 
     def list_sponsors(self) -> List[dict]:
         with self.db.tx() as conn:
-            return [self._sponsor_out(conn, r) for r in self._sponsor_rows(conn)]
+            committed = self._committed_by_sponsor(conn)
+            released = self._released_by_sponsor(conn)
+            projects = self._sponsor_projects(conn)
+            return [
+                self._sponsor_out(
+                    conn,
+                    s,
+                    sums=(
+                        committed.get(s["id"], 0),
+                        released.get(s["id"], 0),
+                    ),
+                    projects=projects.get(s["id"], set()),
+                )
+                for s in self._sponsor_rows(conn)
+            ]
 
     def get_sponsor(self, sponsor_id: int) -> dict:
         with self.db.tx() as conn:
